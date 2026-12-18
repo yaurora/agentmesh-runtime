@@ -180,3 +180,73 @@ func TestPersistAttachOIDCSession(t *testing.T) {
 		t.Fatalf("LoadRefreshToken = %q, want refresh-secret-xyz", rt)
 	}
 }
+
+func TestAnnouncePrivateFlag(t *testing.T) {
+	newFlagSet := func() (*cobra.Command, *announcePrivateValue) {
+		v := newAnnouncePrivateValue(node.AnnouncePrivateTrue)
+		cmd := &cobra.Command{Use: "run"}
+		registerAnnouncePrivateFlag(cmd.Flags(), &v)
+		return cmd, &v
+	}
+
+	t.Run("defaults to true", func(t *testing.T) {
+		cmd, v := newFlagSet()
+		if err := cmd.Flags().Parse(nil); err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		if v.Mode() != node.AnnouncePrivateTrue {
+			t.Fatalf("Mode() = %q, want true", v.Mode())
+		}
+	})
+
+	t.Run("bare --announce-private parses as true", func(t *testing.T) {
+		cmd, v := newFlagSet()
+		if err := cmd.Flags().Parse([]string{"--announce-private"}); err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		if v.Mode() != node.AnnouncePrivateTrue {
+			t.Fatalf("Mode() = %q, want true", v.Mode())
+		}
+	})
+
+	t.Run("explicit true false auto values", func(t *testing.T) {
+		for raw, want := range map[string]node.AnnouncePrivateMode{
+			"true":  node.AnnouncePrivateTrue,
+			"false": node.AnnouncePrivateFalse,
+			"auto":  node.AnnouncePrivateAuto,
+			"AUTO":  node.AnnouncePrivateAuto,
+		} {
+			cmd, v := newFlagSet()
+			if err := cmd.Flags().Parse([]string{"--announce-private=" + raw}); err != nil {
+				t.Fatalf("Parse(%q): %v", raw, err)
+			}
+			if v.Mode() != want {
+				t.Fatalf("raw=%q: Mode() = %q, want %q", raw, v.Mode(), want)
+			}
+		}
+	})
+
+	t.Run("invalid value is rejected", func(t *testing.T) {
+		cmd, _ := newFlagSet()
+		if err := cmd.Flags().Parse([]string{"--announce-private=invalid"}); err == nil {
+			t.Fatal("expected Parse error for --announce-private=invalid")
+		}
+	})
+
+	t.Run("registerAnnouncePrivateFlag configures NoOptDefVal=true and Type", func(t *testing.T) {
+		cmd, v := newFlagSet()
+		f := cmd.Flags().Lookup("announce-private")
+		if f == nil {
+			t.Fatal("missing --announce-private flag")
+		}
+		if f.NoOptDefVal != "true" {
+			t.Fatalf("--announce-private NoOptDefVal = %q, want true", f.NoOptDefVal)
+		}
+		if v.Type() != "true|false|auto" {
+			t.Fatalf("Type() = %q, want true|false|auto", v.Type())
+		}
+		if v.String() != "true" {
+			t.Fatalf("String() = %q, want true", v.String())
+		}
+	})
+}

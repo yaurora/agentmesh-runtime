@@ -1242,6 +1242,9 @@ func (n *AgentMeshNode) Start(ctx context.Context) (startErr error) {
 	}
 	n.startConnectionMonitor(nodeCtx, n.config.MonitorBootstrap, n.config.MonitorInterval, 3)
 	n.startNetWatcher(nodeCtx)
+	if notice := checkRoamingPrivateAnnounceNotice(n.config, n.interfaceMultiaddrs()); notice != "" {
+		logger.Info(notice)
+	}
 	n.startBackground(func() {
 		p2plimits.ObserveStreamPressure(n.Host.Network().Conns, busiestConnStreams, logger.Warnf).Run(nodeCtx, streamPressureInterval)
 	})
@@ -3693,8 +3696,17 @@ func (n *AgentMeshNode) announceFilter(addrs []multiaddr.Multiaddr) []multiaddr.
 		addrs = merged
 	}
 
-	announcePrivate := n.config.AnnouncePrivateAddrs == nil || *n.config.AnnouncePrivateAddrs
-	if !n.config.AllowLoopback || !announcePrivate {
+	extra := n.reservedCircuitAddrs(addrs)
+	hasRelay := hasAnyCircuit(addrs) || len(extra) > 0
+	mode := n.config.EffectiveAnnouncePrivateMode()
+	reachability := n.config.Reachability
+	if reachability == "" {
+		reachability = ReachabilityPrivate
+	}
+	suppressPrivate := mode == AnnouncePrivateFalse ||
+		(mode == AnnouncePrivateAuto && reachability == ReachabilityPrivate && hasRelay)
+
+	if !n.config.AllowLoopback || suppressPrivate {
 		var filtered []multiaddr.Multiaddr
 		for _, addr := range addrs {
 			if hasCircuit(addr) {
@@ -3704,14 +3716,13 @@ func (n *AgentMeshNode) announceFilter(addrs []multiaddr.Multiaddr) []multiaddr.
 			if !n.config.AllowLoopback && isLoopbackOrLinkLocal(addr) {
 				continue
 			}
-			if !announcePrivate && isPrivateIP(addr) {
+			if suppressPrivate && isPrivateIP(addr) {
 				continue
 			}
 			filtered = append(filtered, addr)
 		}
 		addrs = filtered
 	}
-	extra := n.reservedCircuitAddrs(addrs)
 	if len(extra) == 0 {
 		return addrs
 	}
@@ -3768,6 +3779,15 @@ func isLoopbackOrLinkLocal(addr multiaddr.Multiaddr) bool {
 	return false
 }
 
+func hasAnyCircuit(addrs []multiaddr.Multiaddr) bool {
+	for _, a := range addrs {
+		if hasCircuit(a) {
+			return true
+		}
+	}
+	return false
+}
+
 func isPrivateIP(addr multiaddr.Multiaddr) bool {
 	for _, proto := range addr.Protocols() {
 		if proto.Code != multiaddr.P_IP4 && proto.Code != multiaddr.P_IP6 {
@@ -3777,11 +3797,15 @@ func isPrivateIP(addr multiaddr.Multiaddr) bool {
 		if err != nil {
 			continue
 		}
-		ip := net.ParseIP(value)
-		if ip == nil {
+		ip, err := netip.ParseAddr(value)
+		if err != nil {
 			continue
 		}
-		if ip.IsPrivate() {
+		ip = ip.Unmap()
+		if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+			continue
+		}
+		if ip.IsPrivate() || cgnatPrefix.Contains(ip) || benchmarkPrefix.Contains(ip) {
 			return true
 		}
 	}

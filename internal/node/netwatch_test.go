@@ -497,3 +497,149 @@ func TestConcreteListenAndNonLoopbackBindWarnings(t *testing.T) {
 		}
 	})
 }
+
+func TestAnnouncePrivateMatrix(t *testing.T) {
+	privRFC1918 := "/ip4/192.168.1.50/tcp/5002"
+	cgnat := "/ip4/100.64.0.10/tcp/5002"
+	vpnBench := "/ip4/198.18.0.2/tcp/5002"
+	ula := "/ip6/fd00::1/tcp/5002"
+	public := "/ip4/203.0.113.9/tcp/5002"
+	loopback := "/ip4/127.0.0.1/tcp/5002"
+	linkLocal := "/ip4/169.254.1.1/tcp/5002"
+	circuit := "/ip4/198.51.100.1/tcp/4001/p2p/12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN/p2p-circuit"
+
+	toAddrs := func(raw []string) []multiaddr.Multiaddr {
+		out := make([]multiaddr.Multiaddr, 0, len(raw))
+		for _, s := range raw {
+			out = append(out, multiaddr.StringCast(s))
+		}
+		return out
+	}
+	toStrings := func(addrs []multiaddr.Multiaddr) []string {
+		out := make([]string, 0, len(addrs))
+		for _, a := range addrs {
+			out = append(out, a.String())
+		}
+		return out
+	}
+
+	input := toAddrs([]string{privRFC1918, cgnat, vpnBench, ula, public, loopback, linkLocal})
+	inputWithRelay := toAddrs([]string{privRFC1918, cgnat, vpnBench, ula, public, loopback, linkLocal, circuit})
+
+	cases := []struct {
+		name         string
+		mode         AnnouncePrivateMode
+		reachability Reachability
+		allowLoop    bool
+		in           []multiaddr.Multiaddr
+		want         []string
+	}{
+		{
+			name:         "true keeps private CGNAT VPN ULA even with relay",
+			mode:         AnnouncePrivateTrue,
+			reachability: ReachabilityPrivate,
+			in:           inputWithRelay,
+			want:         []string{privRFC1918, cgnat, vpnBench, ula, public, circuit},
+		},
+		{
+			name:         "false suppresses private CGNAT VPN ULA even without relay",
+			mode:         AnnouncePrivateFalse,
+			reachability: ReachabilityAuto,
+			in:           input,
+			want:         []string{public},
+		},
+		{
+			name:         "auto with private reachability and relay suppresses private CGNAT VPN ULA",
+			mode:         AnnouncePrivateAuto,
+			reachability: ReachabilityPrivate,
+			in:           inputWithRelay,
+			want:         []string{public, circuit},
+		},
+		{
+			name:         "auto with private reachability and no relay keeps private addrs for LAN reachability",
+			mode:         AnnouncePrivateAuto,
+			reachability: ReachabilityPrivate,
+			in:           input,
+			want:         []string{privRFC1918, cgnat, vpnBench, ula, public},
+		},
+		{
+			name:         "auto with auto reachability keeps private addrs",
+			mode:         AnnouncePrivateAuto,
+			reachability: ReachabilityAuto,
+			in:           inputWithRelay,
+			want:         []string{privRFC1918, cgnat, vpnBench, ula, public, circuit},
+		},
+		{
+			name:         "allowLoopback with auto+relay keeps loopback and link-local while filtering private/CGNAT",
+			mode:         AnnouncePrivateAuto,
+			reachability: ReachabilityPrivate,
+			allowLoop:    true,
+			in:           inputWithRelay,
+			want:         []string{public, loopback, linkLocal, circuit},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			n := &AgentMeshNode{config: Options{
+				AllowLoopback:       tc.allowLoop,
+				AnnouncePrivateMode: tc.mode,
+				Reachability:        tc.reachability,
+			}}
+			got := toStrings(n.announceFilter(tc.in))
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("announceFilter() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("Options validation accepts true/false/auto and rejects invalid mode", func(t *testing.T) {
+		priv, _, _ := crypto.GenerateKeyPair(crypto.Ed25519, -1)
+		store, err := NewStore(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = store.Close() }()
+
+		for _, m := range []AnnouncePrivateMode{"", AnnouncePrivateTrue, AnnouncePrivateFalse, AnnouncePrivateAuto} {
+			o := Options{PrivKey: priv, Store: store, AnnouncePrivateMode: m}
+			o.Default()
+			if err := o.Validate(); err != nil {
+				t.Fatalf("mode %q unexpected Validate error: %v", m, err)
+			}
+		}
+		bad := Options{PrivKey: priv, Store: store, AnnouncePrivateMode: "bogus"}
+		bad.Default()
+		if err := bad.Validate(); err == nil {
+			t.Fatal("expected Validate error for invalid AnnouncePrivateMode")
+		}
+	})
+
+	t.Run("roaming private announce startup notice fires without leaking raw IPs", func(t *testing.T) {
+		multiIfaces := toAddrs([]string{"/ip4/192.168.1.10", "/ip4/100.64.5.6", "/ip4/198.18.0.5"})
+		notice := checkRoamingPrivateAnnounceNotice(
+			Options{AnnouncePrivateMode: AnnouncePrivateTrue, Reachability: ReachabilityPrivate},
+			multiIfaces,
+		)
+		if notice == "" || !strings.Contains(notice, "--announce-private=auto") {
+			t.Fatalf("unexpected notice: %q", notice)
+		}
+		if strings.Contains(notice, "192.168.1.10") || strings.Contains(notice, "100.64.5.6") || strings.Contains(notice, "198.18.0.5") {
+			t.Fatalf("notice leaked raw IP: %q", notice)
+		}
+
+		// No notice under auto or single private IP.
+		if got := checkRoamingPrivateAnnounceNotice(
+			Options{AnnouncePrivateMode: AnnouncePrivateAuto, Reachability: ReachabilityPrivate},
+			multiIfaces,
+		); got != "" {
+			t.Fatalf("expected empty notice for auto mode, got %q", got)
+		}
+		if got := checkRoamingPrivateAnnounceNotice(
+			Options{AnnouncePrivateMode: AnnouncePrivateTrue, Reachability: ReachabilityPrivate},
+			toAddrs([]string{"/ip4/192.168.1.10", "/ip4/127.0.0.1"}),
+		); got != "" {
+			t.Fatalf("expected empty notice for single private IP, got %q", got)
+		}
+	})
+}

@@ -42,6 +42,7 @@ import (
 	"github.com/multiformats/go-multiaddr"
 	madns "github.com/multiformats/go-multiaddr-dns"
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 )
 
 func init() {
@@ -91,7 +92,7 @@ var (
 	logFormatFlag                string
 	keyGracePeriodFlag           time.Duration
 	allowLoopbackFlag            bool
-	announcePrivateFlag          bool
+	announcePrivateFlag          = newAnnouncePrivateValue(node.AnnouncePrivateTrue)
 	reachabilityFlag             string
 	routersFlag                  int
 	routerSelectorFlags          []string
@@ -118,6 +119,48 @@ var (
 )
 
 var logger = golog.Logger("agentmesh-node-cli")
+
+type announcePrivateValue struct {
+	mode node.AnnouncePrivateMode
+}
+
+func newAnnouncePrivateValue(def node.AnnouncePrivateMode) announcePrivateValue {
+	return announcePrivateValue{mode: def}
+}
+
+func (v *announcePrivateValue) String() string {
+	if v == nil || v.mode == "" {
+		return string(node.AnnouncePrivateTrue)
+	}
+	return string(v.mode)
+}
+
+func (v *announcePrivateValue) Set(s string) error {
+	m, err := node.ParseAnnouncePrivateMode(s)
+	if err != nil {
+		return err
+	}
+	v.mode = m
+	return nil
+}
+
+func (v *announcePrivateValue) Type() string {
+	return "true|false|auto"
+}
+
+func (v *announcePrivateValue) Mode() node.AnnouncePrivateMode {
+	if v == nil || v.mode == "" {
+		return node.AnnouncePrivateTrue
+	}
+	return v.mode
+}
+
+func registerAnnouncePrivateFlag(flags *pflag.FlagSet, target *announcePrivateValue) {
+	flags.Var(target, "announce-private", "Publish this host's private (RFC1918/ULA/CGNAT/VPN) addresses to the mesh: true (always), false (never), or auto (suppress when --reachability=private and a relay circuit is active)")
+	if f := flags.Lookup("announce-private"); f != nil {
+		f.NoOptDefVal = "true"
+	}
+}
 
 // resolveSecretFlag folds a --<name>-path file variant into its value flag
 // and warns when the secret was passed on the command line, where it leaks
@@ -518,7 +561,7 @@ func main() {
 					NodeConfig:               nodeConfig,
 					KeyGracePeriod:           keyGracePeriodFlag,
 					AllowLoopback:            allowLoopbackFlag,
-					AnnouncePrivateAddrs:     &announcePrivateFlag,
+					AnnouncePrivateMode:      announcePrivateFlag.Mode(),
 					Reachability:             node.Reachability(reachabilityFlag),
 					Routers:                  routersFlag,
 					RouterSelector:           routerSelector,
@@ -1083,7 +1126,7 @@ func main() {
 				NodeConfig:               nodeConfig,
 				KeyGracePeriod:           keyGracePeriodFlag,
 				AllowLoopback:            allowLoopbackFlag,
-				AnnouncePrivateAddrs:     &announcePrivateFlag,
+				AnnouncePrivateMode:      announcePrivateFlag.Mode(),
 				MonitorBootstrap:         2 * time.Minute,
 				MonitorInterval:          1 * time.Minute,
 				AutoRelayMinInterval:     30 * time.Second,
@@ -1215,14 +1258,14 @@ func main() {
 	runCmd.Flags().StringVar(&logFormatFlag, "log-format", "text", "Log format (text, json)")
 	runCmd.Flags().DurationVar(&keyGracePeriodFlag, "key-grace-period", 24*time.Hour, "Key grace period for old keys (e.g. 24h)")
 	runCmd.Flags().BoolVar(&allowLoopbackFlag, "allow-loopback", false, "Allow publishing and connecting to loopback/link-local addresses")
-	runCmd.Flags().BoolVar(&announcePrivateFlag, "announce-private", true, "Publish this host's private (RFC1918/ULA) addresses to the mesh; keep enabled for LAN or on-premises meshes, disable when peers are only reachable through routers or public addresses")
+	registerAnnouncePrivateFlag(runCmd.Flags(), &announcePrivateFlag)
 	runCmd.Flags().StringVar(&reachabilityFlag, "reachability", string(node.ReachabilityPrivate), "private: always hold a relay reservation and be reached through the routers, which works behind any NAT. auto: let AutoNAT v2 decide; a node the routers can dial on a public address advertises it and skips the relay. Use auto only where the routers are on the public side of every NAT this node is behind")
 	runCmd.Flags().IntVar(&routersFlag, "routers", node.DefaultRouters, "Routers to keep a session with, out of those the control plane lists (every router when there are fewer); one is enough to be on the mesh, the others are there for when it restarts")
 	runCmd.Flags().StringArrayVar(&routerSelectorFlags, "router-selector", nil, "Attach only to routers that attest this key=value label, repeatable, every pair required (e.g. --router-selector region=eu)")
 	runCmd.Flags().StringArrayVar(&routerPreferFlags, "router-prefer", nil, "Attach to routers that attest this key=value label before others, repeatable, the more pairs attested the earlier (e.g. --router-prefer zone=eu-a)")
 	runCmd.Flags().BoolVar(&offlineAccessFlag, "offline-access", false, "With --join, request OIDC offline access/refresh token for automatic renewal")
 	joinCmd.Flags().BoolVar(&allowLoopbackFlag, "allow-loopback", false, "Allow publishing and connecting to loopback/link-local addresses")
-	joinCmd.Flags().BoolVar(&announcePrivateFlag, "announce-private", true, "Publish this host's private (RFC1918/ULA) addresses to the mesh; keep enabled for LAN or on-premises meshes, disable when peers are only reachable through routers or public addresses")
+	registerAnnouncePrivateFlag(joinCmd.Flags(), &announcePrivateFlag)
 	joinCmd.Flags().DurationVar(&routerConnectTimeoutFlag, "router-connect-timeout", node.DefaultRouterConnectTimeout, "Timeout for dialing each router address")
 	joinCmd.Flags().BoolVar(&offlineAccessFlag, "offline-access", false, "Request OIDC offline access/refresh token for automatic renewal")
 	joinCmd.Flags().StringVar(&bootstrapTokenFlag, "bootstrap-token", "", "Pre-shared bootstrap token for enrollment")

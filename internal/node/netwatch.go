@@ -177,3 +177,48 @@ func checkConcreteListenerDrift(listenAddrs []string, currentIPs map[netip.Addr]
 	}
 	return warnings
 }
+
+var (
+	cgnatPrefix     = netip.MustParsePrefix("100.64.0.0/10")
+	benchmarkPrefix = netip.MustParsePrefix("198.18.0.0/15")
+)
+
+// checkRoamingPrivateAnnounceNotice warns at startup when --reachability=private
+// and --announce-private=true are paired with CGNAT, VPN, or multiple private IPs.
+func checkRoamingPrivateAnnounceNotice(cfg Options, ifaceAddrs []multiaddr.Multiaddr) string {
+	if cfg.EffectiveAnnouncePrivateMode() != AnnouncePrivateTrue {
+		return ""
+	}
+	reachability := cfg.Reachability
+	if reachability == "" {
+		reachability = ReachabilityPrivate
+	}
+	if reachability != ReachabilityPrivate {
+		return ""
+	}
+	privateV4 := make(map[netip.Addr]struct{})
+	hasCGNAT := false
+	hasVPN := false
+	for _, a := range ifaceAddrs {
+		ip, ok := extractIPFromMultiaddr(a)
+		if !ok || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+			continue
+		}
+		if cgnatPrefix.Contains(ip) {
+			hasCGNAT = true
+		}
+		if benchmarkPrefix.Contains(ip) {
+			hasVPN = true
+		}
+		if ip.Is4() && ip.IsPrivate() {
+			privateV4[ip] = struct{}{}
+		}
+	}
+	if !hasCGNAT && !hasVPN && len(privateV4) < 2 {
+		return ""
+	}
+	return fmt.Sprintf(
+		"Node is using --reachability=private with --announce-private=true while multiple or virtual/CGNAT private interfaces are present (private_v4=%d, cgnat=%t, vpn_range=%t); consider --announce-private=auto or --announce-private=false so peers use relay circuits cleanly when roaming",
+		len(privateV4), hasCGNAT, hasVPN,
+	)
+}

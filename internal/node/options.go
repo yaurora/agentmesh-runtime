@@ -17,6 +17,7 @@ package node
 import (
 	"crypto/ed25519"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/agentmesh/api"
@@ -60,6 +61,30 @@ const (
 	ReachabilityAuto    Reachability = "auto"
 )
 
+// AnnouncePrivateMode controls whether private (RFC1918/ULA/CGNAT/VPN) local
+// addresses are published to the mesh.
+type AnnouncePrivateMode string
+
+const (
+	AnnouncePrivateTrue  AnnouncePrivateMode = "true"
+	AnnouncePrivateFalse AnnouncePrivateMode = "false"
+	AnnouncePrivateAuto  AnnouncePrivateMode = "auto"
+)
+
+// ParseAnnouncePrivateMode parses --announce-private values ("true", "false", "auto").
+func ParseAnnouncePrivateMode(s string) (AnnouncePrivateMode, error) {
+	switch AnnouncePrivateMode(strings.ToLower(strings.TrimSpace(s))) {
+	case AnnouncePrivateTrue:
+		return AnnouncePrivateTrue, nil
+	case AnnouncePrivateFalse:
+		return AnnouncePrivateFalse, nil
+	case AnnouncePrivateAuto:
+		return AnnouncePrivateAuto, nil
+	default:
+		return "", fmt.Errorf("invalid --announce-private %q: must be true, false, or auto", s)
+	}
+}
+
 // Options holds all configuration options for a AgentMeshNode.
 type Options struct {
 	PrivKey            crypto.PrivKey
@@ -78,6 +103,10 @@ type Options struct {
 	// those addresses. Set false on nodes that are only reachable via routers or
 	// public addresses, so peers do not learn the host's internal topology.
 	AnnouncePrivateAddrs *bool
+	// AnnouncePrivateMode selects "true", "false", or "auto" (suppresses private
+	// addresses when Reachability is private and a relay circuit is active).
+	// When set, it takes precedence over AnnouncePrivateAddrs.
+	AnnouncePrivateMode AnnouncePrivateMode
 	// Reachability is how the node decides whether peers can dial it
 	// directly. ReachabilityPrivate, the default, assumes they cannot: the
 	// node always holds a relay reservation with the routers and is reached
@@ -289,6 +318,21 @@ func (o *Options) Default() {
 	}
 }
 
+// EffectiveAnnouncePrivateMode resolves AnnouncePrivateMode with fallback to
+// legacy AnnouncePrivateAddrs (nil defaults to true).
+func (o *Options) EffectiveAnnouncePrivateMode() AnnouncePrivateMode {
+	if o == nil {
+		return AnnouncePrivateTrue
+	}
+	if mode := strings.ToLower(strings.TrimSpace(string(o.AnnouncePrivateMode))); mode != "" {
+		return AnnouncePrivateMode(mode)
+	}
+	if o.AnnouncePrivateAddrs != nil && !*o.AnnouncePrivateAddrs {
+		return AnnouncePrivateFalse
+	}
+	return AnnouncePrivateTrue
+}
+
 // Validate verifies that the required options are provided and valid.
 func (o *Options) Validate() error {
 	if o.PrivKey == nil {
@@ -304,6 +348,11 @@ func (o *Options) Validate() error {
 	case "", ReachabilityPrivate, ReachabilityAuto:
 	default:
 		return fmt.Errorf("reachability %q is not %q or %q", o.Reachability, ReachabilityPrivate, ReachabilityAuto)
+	}
+	if o.AnnouncePrivateMode != "" {
+		if _, err := ParseAnnouncePrivateMode(string(o.AnnouncePrivateMode)); err != nil {
+			return err
+		}
 	}
 	if err := api.ValidateLabels(o.RouterSelector); err != nil {
 		return fmt.Errorf("RouterSelector: %w", err)
