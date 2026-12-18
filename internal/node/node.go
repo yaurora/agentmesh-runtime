@@ -31,6 +31,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -71,6 +72,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/multiformats/go-multiaddr"
 	madns "github.com/multiformats/go-multiaddr-dns"
+	manet "github.com/multiformats/go-multiaddr/net"
 	"github.com/prometheus/client_golang/prometheus"
 	"google.golang.org/protobuf/proto"
 )
@@ -384,6 +386,16 @@ type AgentMeshNode struct {
 	catalogMCPServer *mcp.Server
 	egressOnce       sync.Once
 	egressHandler    http.Handler
+
+	monitorTrigger chan struct{}
+
+	netChangeMu            sync.RWMutex
+	lastAddressChangeAt    time.Time
+	addressChangeRefreshes atomic.Uint64
+	knownLocalIPs          map[netip.Addr]struct{}
+	staleLocalIPs          map[netip.Addr]struct{}
+	freshWildcardAddrs     []multiaddr.Multiaddr
+	netChangeOverride      bool
 }
 
 // SetTokenSource configures the live platform/OIDC token source presented as
@@ -844,6 +856,7 @@ func NewAgentMeshNode(cfg Options) (*AgentMeshNode, error) {
 		authSuccess:             make(chan struct{}),
 		reprovideTrigger:        make(chan struct{}, 1),
 		controlPlaneSyncTrigger: make(chan struct{}, 1),
+		monitorTrigger:          make(chan struct{}, 1),
 		tokenSource:             cfg.TokenSource,
 		BiscuitTimeout:          cfg.BiscuitTimeout,
 		logger:                  golog.Logger("agentmesh-node"),
@@ -1223,8 +1236,9 @@ func (n *AgentMeshNode) Start(ctx context.Context) (startErr error) {
 		return fmt.Errorf("failed to start external ingress server: %w", err)
 	}
 
-	// Start connection monitor
+	// Start connection monitor and OS interface-change watcher
 	n.startConnectionMonitor(nodeCtx, n.config.MonitorBootstrap, n.config.MonitorInterval, 3)
+	n.startNetWatcher(nodeCtx)
 	n.startBackground(func() {
 		p2plimits.ObserveStreamPressure(n.Host.Network().Conns, busiestConnStreams, logger.Warnf).Run(nodeCtx, streamPressureInterval)
 	})
@@ -1486,53 +1500,242 @@ func (n *AgentMeshNode) SaveMeshConfig(pubKey []byte, addrs []string) error {
 	return n.Store.SaveMeshConfig(pubKey, addrs)
 }
 
+func (n *AgentMeshNode) interfaceMultiaddrs() []multiaddr.Multiaddr {
+	fn := n.config.InterfaceAddrsFn
+	if fn == nil {
+		fn = manet.InterfaceMultiaddrs
+	}
+	raw, err := fn()
+	if err != nil {
+		logger.Debugf("[Network] Failed to enumerate local interface addresses: %v", err)
+		return nil
+	}
+	return slices.DeleteFunc(slices.Clone(raw), manet.IsIP6LinkLocal)
+}
+
+func (n *AgentMeshNode) snapshotInitialInterfaces() {
+	ifaceAddrs := n.interfaceMultiaddrs()
+	ips := make(map[netip.Addr]struct{}, len(ifaceAddrs))
+	for _, a := range ifaceAddrs {
+		if ip, ok := extractIPFromMultiaddr(a); ok {
+			ips[ip] = struct{}{}
+		}
+	}
+	n.netChangeMu.Lock()
+	n.knownLocalIPs = ips
+	n.netChangeMu.Unlock()
+}
+
+func (n *AgentMeshNode) startNetWatcher(ctx context.Context) {
+	n.snapshotInitialInterfaces()
+	src := n.config.NetChangeSource
+	if src == nil {
+		src = newOSNetChangeSource()
+	}
+	events, err := src.Events(ctx)
+	if err != nil {
+		logger.Warnf("[Network] OS interface-change watcher unavailable: %v", err)
+		return
+	}
+	n.startBackground(func() {
+		runNetChangeCoalescer(
+			ctx,
+			events,
+			n.config.NetWatchDebounce,
+			n.config.NetWatchMaxCoalesce,
+			n.handleNetChange,
+		)
+	})
+}
+
+func (n *AgentMeshNode) handleNetChange() {
+	ifaceAddrs := n.interfaceMultiaddrs()
+	newIPs := make(map[netip.Addr]struct{}, len(ifaceAddrs))
+	for _, a := range ifaceAddrs {
+		if ip, ok := extractIPFromMultiaddr(a); ok {
+			newIPs[ip] = struct{}{}
+		}
+	}
+
+	var listenAddrs []multiaddr.Multiaddr
+	if n.Host != nil {
+		listenAddrs = n.Host.Network().ListenAddresses()
+	} else {
+		for _, s := range n.config.ListenAddrs {
+			if ma, err := multiaddr.NewMultiaddr(strings.TrimSpace(s)); err == nil {
+				listenAddrs = append(listenAddrs, ma)
+			}
+		}
+	}
+	var wildcardListen []multiaddr.Multiaddr
+	for _, la := range listenAddrs {
+		if manet.IsIPUnspecified(la) {
+			wildcardListen = append(wildcardListen, la)
+		}
+	}
+	var fresh []multiaddr.Multiaddr
+	if len(wildcardListen) > 0 && len(ifaceAddrs) > 0 {
+		resolved, err := manet.ResolveUnspecifiedAddresses(wildcardListen, ifaceAddrs)
+		if err != nil {
+			logger.Warnf("[Network] Failed to resolve wildcard listen addresses: %v", err)
+		} else {
+			fresh = resolved
+		}
+	}
+
+	n.netChangeMu.Lock()
+	if n.staleLocalIPs == nil {
+		n.staleLocalIPs = make(map[netip.Addr]struct{})
+	}
+	for ip := range n.knownLocalIPs {
+		if _, present := newIPs[ip]; !present {
+			n.staleLocalIPs[ip] = struct{}{}
+		}
+	}
+	for ip := range newIPs {
+		delete(n.staleLocalIPs, ip)
+	}
+	n.knownLocalIPs = newIPs
+	n.freshWildcardAddrs = fresh
+	n.netChangeOverride = true
+	n.lastAddressChangeAt = time.Now().UTC()
+	n.netChangeMu.Unlock()
+
+	refreshes := n.addressChangeRefreshes.Add(1)
+	logger.Infof("[Network] OS interface change coalesced (refresh #%d, local_ips=%d); refreshing addresses and waking monitor", refreshes, len(newIPs))
+
+	for _, w := range checkConcreteListenerDrift(n.config.ListenAddrs, newIPs) {
+		logger.Warnf("[Network] %s", w)
+	}
+	n.triggerMonitorCheck()
+	n.triggerReprovide()
+}
+
+func (n *AgentMeshNode) triggerMonitorCheck() {
+	if n.monitorTrigger == nil {
+		return
+	}
+	select {
+	case n.monitorTrigger <- struct{}{}:
+	default:
+	}
+}
+
 func (n *AgentMeshNode) startConnectionMonitor(ctx context.Context, bootstrapDuration, checkInterval time.Duration, maxFailures int) {
 	n.startBackground(func() {
-		// Wait for initial bootstrap to complete
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(bootstrapDuration):
-		}
+		runConnectionMonitor(
+			ctx,
+			n,
+			bootstrapDuration,
+			checkInterval,
+			maxFailures,
+			n.authSuccess,
+			n.monitorTrigger,
+			n.sweepAdmissions,
+			func(c context.Context) { n.announceAll(c) },
+			func(consecutiveFailures, limit int) {
+				if !n.config.DisableFatalExit {
+					logger.Fatalf("[Monitor] Failed to reconnect to a router for %d consecutive checks. Exiting to avoid network partition.", limit)
+				}
+				logger.Errorf("[Monitor] Failed to reconnect to a router for %d consecutive checks; keeping embedded member running for background recovery.", limit)
+			},
+		)
+	})
+}
 
-		ticker := time.NewTicker(checkInterval)
-		defer ticker.Stop()
+func runConnectionMonitor(
+	ctx context.Context,
+	mgr routerAttacher,
+	bootstrapDuration, checkInterval time.Duration,
+	maxFailures int,
+	authReady <-chan struct{},
+	trigger <-chan struct{},
+	onSweep func(time.Time),
+	onReconnected func(context.Context),
+	onFatal func(consecutiveFailures, maxFailures int),
+) {
+	if checkInterval <= 0 {
+		checkInterval = time.Minute
+	}
 
-		consecutiveFailures := 0
+	wokeEarly := false
+	if bootstrapDuration > 0 {
+		bootTimer := time.NewTimer(bootstrapDuration)
+	waitBoot:
 		for {
 			select {
 			case <-ctx.Done():
+				stopAndDrainTimer(bootTimer)
 				return
-			case <-ticker.C:
-				n.sweepAdmissions(time.Now())
-				stable, reconnected := checkRouterConnection(ctx, n)
-
-				if stable {
-					if consecutiveFailures > 0 {
-						logger.Infof("[Monitor] Connection to router is stable. Resetting failure count.")
-						consecutiveFailures = 0
+			case <-bootTimer.C:
+				break waitBoot
+			case <-trigger:
+				ready := authReady == nil
+				if !ready {
+					select {
+					case <-authReady:
+						ready = true
+					default:
 					}
-					continue
 				}
-
-				if reconnected {
-					logger.Infof("[Monitor] Reconnected successfully. Announcing services again...")
-					n.announceAll(ctx)
-					consecutiveFailures = 0
-					continue
-				}
-
-				consecutiveFailures++
-				logger.Errorf("[Monitor] Failed to reconnect to a router. Consecutive failures: %d/%d", consecutiveFailures, maxFailures)
-				if consecutiveFailures >= maxFailures {
-					if !n.config.DisableFatalExit {
-						logger.Fatalf("[Monitor] Failed to reconnect to a router for %d consecutive checks. Exiting to avoid network partition.", maxFailures)
-					}
-					logger.Errorf("[Monitor] Failed to reconnect to a router for %d consecutive checks; keeping embedded member running for background recovery.", maxFailures)
+				if ready {
+					stopAndDrainTimer(bootTimer)
+					wokeEarly = true
+					break waitBoot
 				}
 			}
 		}
-	})
+	}
+
+	ticker := time.NewTicker(checkInterval)
+	defer ticker.Stop()
+
+	consecutiveFailures := 0
+	runCheck := func(triggered bool) {
+		if onSweep != nil {
+			onSweep(time.Now())
+		}
+		stable, reconnected := checkRouterConnection(ctx, mgr)
+		if stable {
+			if consecutiveFailures > 0 {
+				logger.Infof("[Monitor] Connection to router is stable. Resetting failure count.")
+				consecutiveFailures = 0
+			}
+			return
+		}
+		if reconnected {
+			logger.Infof("[Monitor] Reconnected successfully. Announcing services again...")
+			if onReconnected != nil {
+				onReconnected(ctx)
+			}
+			consecutiveFailures = 0
+			return
+		}
+		if triggered {
+			logger.Warnf("[Monitor] Network-change router check found no attached router; keeping periodic failure budget (%d/%d) unchanged", consecutiveFailures, maxFailures)
+			return
+		}
+		consecutiveFailures++
+		logger.Errorf("[Monitor] Failed to reconnect to a router. Consecutive failures: %d/%d", consecutiveFailures, maxFailures)
+		if consecutiveFailures >= maxFailures && onFatal != nil {
+			onFatal(consecutiveFailures, maxFailures)
+		}
+	}
+
+	if wokeEarly {
+		runCheck(true)
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			runCheck(false)
+		case <-trigger:
+			runCheck(true)
+		}
+	}
 }
 
 func (n *AgentMeshNode) RegisterStaticServices(ctx context.Context, services []api.ServiceConfig) error {
@@ -3448,6 +3651,45 @@ func sanitizeInboundConnectionHeaders(h http.Header) {
 // a mesh on private or loopback addresses would otherwise publish no path to
 // a node that is reachable through its routers alone.
 func (n *AgentMeshNode) announceFilter(addrs []multiaddr.Multiaddr) []multiaddr.Multiaddr {
+	n.netChangeMu.RLock()
+	override := n.netChangeOverride
+	var stale map[netip.Addr]struct{}
+	var fresh []multiaddr.Multiaddr
+	if override {
+		if len(n.staleLocalIPs) > 0 {
+			stale = maps.Clone(n.staleLocalIPs)
+		}
+		fresh = slices.Clone(n.freshWildcardAddrs)
+	}
+	n.netChangeMu.RUnlock()
+
+	if override {
+		seen := make(map[string]struct{}, len(addrs)+len(fresh))
+		merged := make([]multiaddr.Multiaddr, 0, len(addrs)+len(fresh))
+		for _, addr := range addrs {
+			if !hasCircuit(addr) {
+				if ip, ok := extractIPFromMultiaddr(addr); ok {
+					if _, isStale := stale[ip]; isStale {
+						continue
+					}
+				}
+			}
+			key := addr.String()
+			if _, dup := seen[key]; !dup {
+				seen[key] = struct{}{}
+				merged = append(merged, addr)
+			}
+		}
+		for _, fa := range fresh {
+			key := fa.String()
+			if _, dup := seen[key]; !dup {
+				seen[key] = struct{}{}
+				merged = append(merged, fa)
+			}
+		}
+		addrs = merged
+	}
+
 	announcePrivate := n.config.AnnouncePrivateAddrs == nil || *n.config.AnnouncePrivateAddrs
 	if !n.config.AllowLoopback || !announcePrivate {
 		var filtered []multiaddr.Multiaddr

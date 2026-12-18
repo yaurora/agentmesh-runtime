@@ -160,7 +160,9 @@ type networkInfoResponse struct {
 	// DirectoryAddresses is what the directory holds for this node: the
 	// addresses of the record it last announced, which follow
 	// AnnouncedAddresses at the next announcement pass.
-	DirectoryAddresses []string `json:"directory_addresses"`
+	DirectoryAddresses     []string `json:"directory_addresses"`
+	LastAddressChangeAt    string   `json:"last_address_change_at,omitempty"`
+	AddressChangeRefreshes uint64   `json:"address_change_refreshes"`
 }
 
 // recordAnnouncer is a directory that remembers the record it last
@@ -313,10 +315,20 @@ func (n *AgentMeshNode) networkInfo() networkInfoResponse {
 		}
 	}
 
+	n.netChangeMu.RLock()
+	lastChange := n.lastAddressChangeAt
+	n.netChangeMu.RUnlock()
+	var lastChangeStr string
+	if !lastChange.IsZero() {
+		lastChangeStr = lastChange.UTC().Format(time.RFC3339Nano)
+	}
+
 	return networkInfoResponse{
-		ListenAddresses:    listenAddrs,
-		AnnouncedAddresses: announcedAddrs,
-		DirectoryAddresses: directoryAddrs,
+		ListenAddresses:        listenAddrs,
+		AnnouncedAddresses:     announcedAddrs,
+		DirectoryAddresses:     directoryAddrs,
+		LastAddressChangeAt:    lastChangeStr,
+		AddressChangeRefreshes: n.addressChangeRefreshes.Load(),
 	}
 }
 

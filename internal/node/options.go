@@ -192,6 +192,18 @@ type Options struct {
 	// OnStreamRefused, when non-nil, is invoked whenever the libp2p auth gate
 	// refuses an unauthenticated or non-router stream.
 	OnStreamRefused func(scope, protocol string)
+	// NetChangeSource emits OS network interface/route change notifications.
+	// When nil, the OS-native watcher is used.
+	NetChangeSource NetChangeSource
+	// NetWatchDebounce and NetWatchMaxCoalesce bound how OS interface-change
+	// bursts are coalesced before refreshing host addresses and checking routers.
+	NetWatchDebounce    time.Duration
+	NetWatchMaxCoalesce time.Duration
+	// InterfaceAddrsFn overrides OS interface enumeration in tests.
+	InterfaceAddrsFn func() ([]multiaddr.Multiaddr, error)
+	// BindAddr records the configured local gateway HTTP --bind-addr so startup
+	// checks can warn on non-loopback bindings.
+	BindAddr string
 }
 
 // Default applies default values to Options if they are not specified.
