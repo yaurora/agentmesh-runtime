@@ -393,7 +393,7 @@ type AgentMeshNode struct {
 	lastAddressChangeAt    time.Time
 	addressChangeRefreshes atomic.Uint64
 	knownLocalIPs          map[netip.Addr]struct{}
-	staleLocalIPs          map[netip.Addr]struct{}
+	staleLocalIPs          map[netip.Addr]time.Time
 	freshWildcardAddrs     []multiaddr.Multiaddr
 	netChangeOverride      bool
 }
@@ -1242,8 +1242,10 @@ func (n *AgentMeshNode) Start(ctx context.Context) (startErr error) {
 	}
 	n.startConnectionMonitor(nodeCtx, n.config.MonitorBootstrap, n.config.MonitorInterval, 3)
 	n.startNetWatcher(nodeCtx)
-	if notice := checkRoamingPrivateAnnounceNotice(n.config, n.interfaceMultiaddrs()); notice != "" {
-		logger.Info(notice)
+	if ifaces, err := n.interfaceMultiaddrs(); err == nil {
+		if notice := checkRoamingPrivateAnnounceNotice(n.config, ifaces); notice != "" {
+			logger.Info(notice)
+		}
 	}
 	n.startBackground(func() {
 		p2plimits.ObserveStreamPressure(n.Host.Network().Conns, busiestConnStreams, logger.Warnf).Run(nodeCtx, streamPressureInterval)
@@ -1506,7 +1508,12 @@ func (n *AgentMeshNode) SaveMeshConfig(pubKey []byte, addrs []string) error {
 	return n.Store.SaveMeshConfig(pubKey, addrs)
 }
 
-func (n *AgentMeshNode) interfaceMultiaddrs() []multiaddr.Multiaddr {
+const (
+	staleLocalIPTTL  = 5 * time.Minute
+	maxStaleLocalIPs = 256
+)
+
+func (n *AgentMeshNode) interfaceMultiaddrs() ([]multiaddr.Multiaddr, error) {
 	fn := n.config.InterfaceAddrsFn
 	if fn == nil {
 		fn = manet.InterfaceMultiaddrs
@@ -1514,13 +1521,16 @@ func (n *AgentMeshNode) interfaceMultiaddrs() []multiaddr.Multiaddr {
 	raw, err := fn()
 	if err != nil {
 		logger.Debugf("[Network] Failed to enumerate local interface addresses: %v", err)
-		return nil
+		return nil, err
 	}
-	return slices.DeleteFunc(slices.Clone(raw), manet.IsIP6LinkLocal)
+	return slices.DeleteFunc(slices.Clone(raw), manet.IsIP6LinkLocal), nil
 }
 
 func (n *AgentMeshNode) snapshotInitialInterfaces() {
-	ifaceAddrs := n.interfaceMultiaddrs()
+	ifaceAddrs, err := n.interfaceMultiaddrs()
+	if err != nil {
+		return
+	}
 	ips := make(map[netip.Addr]struct{}, len(ifaceAddrs))
 	for _, a := range ifaceAddrs {
 		if ip, ok := extractIPFromMultiaddr(a); ok {
@@ -1530,6 +1540,27 @@ func (n *AgentMeshNode) snapshotInitialInterfaces() {
 	n.netChangeMu.Lock()
 	n.knownLocalIPs = ips
 	n.netChangeMu.Unlock()
+}
+
+func (n *AgentMeshNode) pruneStaleLocalIPsLocked(now time.Time) {
+	for ip, departedAt := range n.staleLocalIPs {
+		if now.Sub(departedAt) > staleLocalIPTTL {
+			delete(n.staleLocalIPs, ip)
+		}
+	}
+	for len(n.staleLocalIPs) > maxStaleLocalIPs {
+		var oldestIP netip.Addr
+		var oldestAt time.Time
+		first := true
+		for ip, departedAt := range n.staleLocalIPs {
+			if first || departedAt.Before(oldestAt) {
+				oldestIP = ip
+				oldestAt = departedAt
+				first = false
+			}
+		}
+		delete(n.staleLocalIPs, oldestIP)
+	}
 }
 
 func (n *AgentMeshNode) startNetWatcher(ctx context.Context) {
@@ -1555,7 +1586,19 @@ func (n *AgentMeshNode) startNetWatcher(ctx context.Context) {
 }
 
 func (n *AgentMeshNode) handleNetChange() {
-	ifaceAddrs := n.interfaceMultiaddrs()
+	now := time.Now().UTC()
+	ifaceAddrs, err := n.interfaceMultiaddrs()
+	if err != nil {
+		logger.Warnf("[Network] OS interface change detected but address enumeration failed (%v); preserving cached interface snapshot and waking monitor", err)
+		n.netChangeMu.Lock()
+		n.lastAddressChangeAt = now
+		n.netChangeMu.Unlock()
+		n.addressChangeRefreshes.Add(1)
+		n.triggerMonitorCheck()
+		n.triggerReprovide()
+		return
+	}
+
 	newIPs := make(map[netip.Addr]struct{}, len(ifaceAddrs))
 	for _, a := range ifaceAddrs {
 		if ip, ok := extractIPFromMultiaddr(a); ok {
@@ -1591,20 +1634,22 @@ func (n *AgentMeshNode) handleNetChange() {
 
 	n.netChangeMu.Lock()
 	if n.staleLocalIPs == nil {
-		n.staleLocalIPs = make(map[netip.Addr]struct{})
+		n.staleLocalIPs = make(map[netip.Addr]time.Time)
 	}
+	n.pruneStaleLocalIPsLocked(now)
 	for ip := range n.knownLocalIPs {
 		if _, present := newIPs[ip]; !present {
-			n.staleLocalIPs[ip] = struct{}{}
+			n.staleLocalIPs[ip] = now
 		}
 	}
 	for ip := range newIPs {
 		delete(n.staleLocalIPs, ip)
 	}
+	n.pruneStaleLocalIPsLocked(now)
 	n.knownLocalIPs = newIPs
 	n.freshWildcardAddrs = fresh
 	n.netChangeOverride = true
-	n.lastAddressChangeAt = time.Now().UTC()
+	n.lastAddressChangeAt = now
 	n.netChangeMu.Unlock()
 
 	refreshes := n.addressChangeRefreshes.Add(1)
@@ -3663,7 +3708,15 @@ func (n *AgentMeshNode) announceFilter(addrs []multiaddr.Multiaddr) []multiaddr.
 	var fresh []multiaddr.Multiaddr
 	if override {
 		if len(n.staleLocalIPs) > 0 {
-			stale = maps.Clone(n.staleLocalIPs)
+			now := time.Now().UTC()
+			for ip, departedAt := range n.staleLocalIPs {
+				if now.Sub(departedAt) <= staleLocalIPTTL {
+					if stale == nil {
+						stale = make(map[netip.Addr]struct{}, len(n.staleLocalIPs))
+					}
+					stale[ip] = struct{}{}
+				}
+			}
 		}
 		fresh = slices.Clone(n.freshWildcardAddrs)
 	}

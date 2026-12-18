@@ -45,8 +45,10 @@ func (s *linuxNetChangeSource) Events(ctx context.Context) (<-chan struct{}, err
 
 	out := make(chan struct{}, 1)
 	loopDone := make(chan struct{})
+	cancelDone := make(chan struct{})
 
 	go func() {
+		defer close(cancelDone)
 		select {
 		case <-ctx.Done():
 			_ = wakeW.Close()
@@ -57,6 +59,7 @@ func (s *linuxNetChangeSource) Events(ctx context.Context) (<-chan struct{}, err
 	go func() {
 		defer func() {
 			close(loopDone)
+			<-cancelDone
 			_ = unix.Close(sockFD)
 			_ = wakeW.Close()
 			_ = wakeR.Close()
@@ -99,6 +102,10 @@ func (s *linuxNetChangeSource) Events(ctx context.Context) (<-chan struct{}, err
 				nr, _, readErr := unix.Recvfrom(sockFD, buf, 0)
 				if readErr != nil {
 					if readErr == unix.EAGAIN || readErr == unix.EWOULDBLOCK {
+						break
+					}
+					if readErr == unix.ENOBUFS {
+						notify = true
 						break
 					}
 					if readErr == unix.EINTR {

@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"os"
 	"runtime"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -20,11 +21,14 @@ func newOSNetChangeSource() NetChangeSource {
 }
 
 func (s *darwinNetChangeSource) Events(ctx context.Context) (<-chan struct{}, error) {
+	syscall.ForkLock.RLock()
 	sockFD, err := unix.Socket(unix.AF_ROUTE, unix.SOCK_RAW, unix.AF_UNSPEC)
 	if err != nil {
+		syscall.ForkLock.RUnlock()
 		return nil, err
 	}
 	unix.CloseOnExec(sockFD)
+	syscall.ForkLock.RUnlock()
 	if err := unix.SetNonblock(sockFD, true); err != nil {
 		_ = unix.Close(sockFD)
 		return nil, err
@@ -38,8 +42,10 @@ func (s *darwinNetChangeSource) Events(ctx context.Context) (<-chan struct{}, er
 
 	out := make(chan struct{}, 1)
 	loopDone := make(chan struct{})
+	cancelDone := make(chan struct{})
 
 	go func() {
+		defer close(cancelDone)
 		select {
 		case <-ctx.Done():
 			_ = wakeW.Close()
@@ -50,6 +56,7 @@ func (s *darwinNetChangeSource) Events(ctx context.Context) (<-chan struct{}, er
 	go func() {
 		defer func() {
 			close(loopDone)
+			<-cancelDone
 			_ = unix.Close(sockFD)
 			_ = wakeW.Close()
 			_ = wakeR.Close()
@@ -92,6 +99,10 @@ func (s *darwinNetChangeSource) Events(ctx context.Context) (<-chan struct{}, er
 				nr, readErr := unix.Read(sockFD, buf)
 				if readErr != nil {
 					if readErr == unix.EAGAIN || readErr == unix.EWOULDBLOCK {
+						break
+					}
+					if readErr == unix.ENOBUFS {
+						notify = true
 						break
 					}
 					if readErr == unix.EINTR {

@@ -3,6 +3,8 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -230,6 +232,104 @@ func TestNetWatchDebounceAndSignalAddressChange(t *testing.T) {
 		case <-synthetic.monitorTrigger:
 		default:
 			t.Fatal("expected handleNetChange to signal monitorTrigger")
+		}
+	})
+
+	t.Run("transient interface enumeration error preserves cached snapshot and staleLocalIPs is bounded with TTL", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		var ifMu sync.Mutex
+		var failEnum bool
+		currentIfaces := []multiaddr.Multiaddr{multiaddr.StringCast("/ip4/198.51.100.10")}
+		src := newFakeNetChangeSource()
+
+		n, cleanup := startBareNodeWithOptions(t, ctx, func(opts *Options) {
+			opts.NetChangeSource = src
+			opts.NetWatchDebounce = 25 * time.Millisecond
+			opts.NetWatchMaxCoalesce = 80 * time.Millisecond
+			opts.InterfaceAddrsFn = func() ([]multiaddr.Multiaddr, error) {
+				ifMu.Lock()
+				defer ifMu.Unlock()
+				if failEnum {
+					return nil, errors.New("transient interface enumeration failure")
+				}
+				out := make([]multiaddr.Multiaddr, len(currentIfaces))
+				copy(out, currentIfaces)
+				return out, nil
+			}
+		})
+		defer cleanup()
+
+		// Step 1: transition cleanly so netChangeOverride becomes true with /ip4/203.0.113.42.
+		ifMu.Lock()
+		currentIfaces = []multiaddr.Multiaddr{multiaddr.StringCast("/ip4/203.0.113.42")}
+		ifMu.Unlock()
+		src.ch <- struct{}{}
+		deadline := time.Now().Add(2 * time.Second)
+		for n.addressChangeRefreshes.Load() < 1 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if got := n.addressChangeRefreshes.Load(); got != 1 {
+			t.Fatalf("addressChangeRefreshes = %d, want 1", got)
+		}
+
+		// Step 2: transient enumeration failure must not wipe knownLocalIPs or freshWildcardAddrs.
+		ifMu.Lock()
+		failEnum = true
+		ifMu.Unlock()
+		src.ch <- struct{}{}
+		deadline = time.Now().Add(2 * time.Second)
+		for n.addressChangeRefreshes.Load() < 2 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if got := n.addressChangeRefreshes.Load(); got != 2 {
+			t.Fatalf("addressChangeRefreshes = %d, want 2", got)
+		}
+		addrs := n.Host.Addrs()
+		if !containsMultiaddrPrefix(addrs, "/ip4/203.0.113.42/") {
+			t.Fatalf("transient enumeration error dropped cached /ip4/203.0.113.42/: %v", addrs)
+		}
+		n.netChangeMu.RLock()
+		_, hasActiveKnown := n.knownLocalIPs[netip.MustParseAddr("203.0.113.42")]
+		_, markedStale := n.staleLocalIPs[netip.MustParseAddr("203.0.113.42")]
+		n.netChangeMu.RUnlock()
+		if !hasActiveKnown || markedStale {
+			t.Fatalf("expected active IP preserved on enumeration error (hasActiveKnown=%v, markedStale=%v)", hasActiveKnown, markedStale)
+		}
+
+		// Step 3: expired staleLocalIPs entries stop filtering in announceFilter and cap <= maxStaleLocalIPs.
+		n.netChangeMu.Lock()
+		expiredIP := netip.MustParseAddr("198.51.100.77")
+		n.staleLocalIPs[expiredIP] = time.Now().UTC().Add(-(staleLocalIPTTL + time.Second))
+		n.netChangeMu.Unlock()
+		filtered := n.announceFilter([]multiaddr.Multiaddr{multiaddr.StringCast("/ip4/198.51.100.77/tcp/5002")})
+		if !containsMultiaddrPrefix(filtered, "/ip4/198.51.100.77/") {
+			t.Fatalf("expected expired staleLocalIP to no longer be stripped, got %v", filtered)
+		}
+
+		// Rotate > maxStaleLocalIPs unique IPs through handleNetChange to confirm bounded eviction.
+		rotNode := &AgentMeshNode{
+			config: Options{
+				ListenAddrs: []string{"/ip4/0.0.0.0/tcp/5002"},
+			},
+			reprovideTrigger: make(chan struct{}, 1),
+			monitorTrigger:   make(chan struct{}, 1),
+		}
+		for i := 0; i < maxStaleLocalIPs+50; i++ {
+			b2 := byte(i / 250)
+			b3 := byte(1 + (i % 250))
+			ipStr := fmt.Sprintf("/ip4/203.%d.%d.1", b2, b3)
+			rotNode.config.InterfaceAddrsFn = func() ([]multiaddr.Multiaddr, error) {
+				return []multiaddr.Multiaddr{multiaddr.StringCast(ipStr)}, nil
+			}
+			rotNode.handleNetChange()
+		}
+		rotNode.netChangeMu.RLock()
+		staleCount := len(rotNode.staleLocalIPs)
+		rotNode.netChangeMu.RUnlock()
+		if staleCount > maxStaleLocalIPs {
+			t.Fatalf("staleLocalIPs grew to %d, want <= %d", staleCount, maxStaleLocalIPs)
 		}
 	})
 

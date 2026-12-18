@@ -4,17 +4,35 @@ package node
 
 import (
 	"context"
-	"runtime"
+	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
 var (
-	iphlpapiDLL              = windows.NewLazySystemDLL("iphlpapi.dll")
-	procNotifyAddrChange     = iphlpapiDLL.NewProc("NotifyAddrChange")
-	procCancelIPChangeNotify = iphlpapiDLL.NewProc("CancelIPChangeNotify")
+	iphlpapiDLL                   = windows.NewLazySystemDLL("iphlpapi.dll")
+	procNotifyUnicastIPAddrChange = iphlpapiDLL.NewProc("NotifyUnicastIpAddressChange")
+	procNotifyIPInterfaceChange   = iphlpapiDLL.NewProc("NotifyIpInterfaceChange")
+	procCancelMibChangeNotify2    = iphlpapiDLL.NewProc("CancelMibChangeNotify2")
+
+	winNetWatchOnce      sync.Once
+	winNetWatchCallback  uintptr
+	winNetWatchSeq       atomic.Uintptr
+	winNetWatchListeners sync.Map // uintptr -> chan struct{}
 )
+
+func windowsNetChangeCallback(callerContext, _, _ uintptr) uintptr {
+	if v, ok := winNetWatchListeners.Load(callerContext); ok {
+		ch := v.(chan struct{})
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+	return 0
+}
 
 type windowsNetChangeSource struct{}
 
@@ -23,83 +41,64 @@ func newOSNetChangeSource() NetChangeSource {
 }
 
 func (s *windowsNetChangeSource) Events(ctx context.Context) (<-chan struct{}, error) {
-	if err := procNotifyAddrChange.Find(); err != nil {
+	if err := procNotifyUnicastIPAddrChange.Find(); err != nil {
 		return nil, err
 	}
-	if err := procCancelIPChangeNotify.Find(); err != nil {
+	if err := procNotifyIPInterfaceChange.Find(); err != nil {
+		return nil, err
+	}
+	if err := procCancelMibChangeNotify2.Find(); err != nil {
 		return nil, err
 	}
 
-	addrEvent, err := windows.CreateEvent(nil, 1, 0, nil)
-	if err != nil {
-		return nil, err
-	}
-	cancelEvent, err := windows.CreateEvent(nil, 1, 0, nil)
-	if err != nil {
-		_ = windows.CloseHandle(addrEvent)
-		return nil, err
+	winNetWatchOnce.Do(func() {
+		winNetWatchCallback = windows.NewCallback(windowsNetChangeCallback)
+	})
+
+	id := winNetWatchSeq.Add(1)
+	for id == 0 {
+		id = winNetWatchSeq.Add(1)
 	}
 
 	out := make(chan struct{}, 1)
-	loopDone := make(chan struct{})
+	winNetWatchListeners.Store(id, out)
+
+	var addrHandle windows.Handle
+	r1, _, _ := procNotifyUnicastIPAddrChange.Call(
+		uintptr(windows.AF_UNSPEC),
+		winNetWatchCallback,
+		id,
+		0,
+		uintptr(unsafe.Pointer(&addrHandle)),
+	)
+	if r1 != 0 {
+		winNetWatchListeners.Delete(id)
+		close(out)
+		return nil, windows.Errno(r1)
+	}
+
+	var ifaceHandle windows.Handle
+	r2, _, _ := procNotifyIPInterfaceChange.Call(
+		uintptr(windows.AF_UNSPEC),
+		winNetWatchCallback,
+		id,
+		0,
+		uintptr(unsafe.Pointer(&ifaceHandle)),
+	)
+	if r2 != 0 {
+		_, _, _ = procCancelMibChangeNotify2.Call(uintptr(addrHandle))
+		winNetWatchListeners.Delete(id)
+		close(out)
+		return nil, windows.Errno(r2)
+	}
 
 	go func() {
-		select {
-		case <-ctx.Done():
-			_ = windows.SetEvent(cancelEvent)
-		case <-loopDone:
-		}
-	}()
-
-	go func() {
-		defer func() {
-			close(loopDone)
-			_ = windows.CloseHandle(addrEvent)
-			_ = windows.CloseHandle(cancelEvent)
-			close(out)
-		}()
-
-		handles := []windows.Handle{addrEvent, cancelEvent}
-		ov := new(windows.Overlapped)
-
-		for {
-			if ctx.Err() != nil {
-				return
-			}
-			_ = windows.ResetEvent(addrEvent)
-			*ov = windows.Overlapped{HEvent: addrEvent}
-			var notifyHandle windows.Handle
-
-			r1, _, _ := procNotifyAddrChange.Call(
-				uintptr(unsafe.Pointer(&notifyHandle)),
-				uintptr(unsafe.Pointer(ov)),
-			)
-			switch r1 {
-			case 0:
-				select {
-				case out <- struct{}{}:
-				default:
-				}
-				continue
-			case uintptr(windows.ERROR_IO_PENDING):
-			default:
-				return
-			}
-
-			waitRes, waitErr := windows.WaitForMultipleObjects(handles, false, windows.INFINITE)
-			if waitErr != nil || waitRes != windows.WAIT_OBJECT_0 {
-				// Overlapped NotifyAddrChange is still pending: cancel it before freeing ov.
-				_, _, _ = procCancelIPChangeNotify.Call(uintptr(unsafe.Pointer(ov)))
-				runtime.KeepAlive(ov)
-				return
-			}
-			runtime.KeepAlive(ov)
-
-			select {
-			case out <- struct{}{}:
-			default:
-			}
-		}
+		<-ctx.Done()
+		// CancelMibChangeNotify2 waits synchronously for any in-flight callback to return.
+		_, _, _ = procCancelMibChangeNotify2.Call(uintptr(addrHandle))
+		_, _, _ = procCancelMibChangeNotify2.Call(uintptr(ifaceHandle))
+		winNetWatchListeners.Delete(id)
+		close(out)
 	}()
 
 	return out, nil
