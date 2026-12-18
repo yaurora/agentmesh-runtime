@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -432,4 +434,66 @@ func TestDebugNetworkInfoUpdatesAfterAddressChange(t *testing.T) {
 			t.Fatalf("expected post-change %s to serialize as JSON array, got %#v", key, rawAfter[key])
 		}
 	}
+}
+
+func TestConcreteListenAndNonLoopbackBindWarnings(t *testing.T) {
+	t.Run("wildcard listen and loopback or empty bind-addr produce zero warnings", func(t *testing.T) {
+		for _, bindAddr := range []string{"", "127.0.0.1:8080", "localhost:8080", "[::1]:8080"} {
+			if got := checkStaticBindWarnings([]string{"/ip4/0.0.0.0/udp/5001/quic-v1", "/ip4/0.0.0.0/tcp/5002", "/ip4/127.0.0.1/tcp/5003"}, bindAddr); len(got) != 0 {
+				t.Fatalf("bindAddr=%q: unexpected warnings %v", bindAddr, got)
+			}
+		}
+	})
+
+	t.Run("concrete listen and non-loopback bind-addr emit actionable warnings", func(t *testing.T) {
+		got := checkStaticBindWarnings(
+			[]string{"/ip4/198.51.100.10/tcp/5002", "/ip6/2001:db8::10/tcp/5002"},
+			"0.0.0.0:8080",
+		)
+		if len(got) != 3 {
+			t.Fatalf("got %d warnings %v, want 3", len(got), got)
+		}
+		if !strings.Contains(got[0], "198.51.100.10") || !strings.Contains(got[0], "/ip4/0.0.0.0/...") {
+			t.Fatalf("unexpected IPv4 concrete listen warning: %q", got[0])
+		}
+		if !strings.Contains(got[1], "2001:db8::10") || !strings.Contains(got[1], "/ip6/::/...") {
+			t.Fatalf("unexpected IPv6 concrete listen warning: %q", got[1])
+		}
+		if !strings.Contains(got[2], "0.0.0.0:8080") || !strings.Contains(got[2], "non-loopback") {
+			t.Fatalf("unexpected bind-addr warning: %q", got[2])
+		}
+	})
+
+	t.Run("concrete listener drift warns without mutating config.ListenAddrs", func(t *testing.T) {
+		listen := []string{"/ip4/198.51.100.10/tcp/5002", "/ip4/0.0.0.0/udp/5001/quic-v1"}
+		currentIPs := map[netip.Addr]struct{}{
+			netip.MustParseAddr("203.0.113.42"): {},
+		}
+		drift := checkConcreteListenerDrift(listen, currentIPs)
+		if len(drift) != 1 || !strings.Contains(drift[0], "198.51.100.10") || !strings.Contains(drift[0], "will not silently widen") {
+			t.Fatalf("unexpected drift warnings: %v", drift)
+		}
+
+		// Present IP produces no drift warning.
+		currentIPs[netip.MustParseAddr("198.51.100.10")] = struct{}{}
+		if got := checkConcreteListenerDrift(listen, currentIPs); len(got) != 0 {
+			t.Fatalf("expected no drift when concrete IP is present, got %v", got)
+		}
+
+		// handleNetChange preserves explicit ListenAddrs and does not rebind to wildcard.
+		n := &AgentMeshNode{
+			config: Options{
+				ListenAddrs: slices.Clone(listen),
+				InterfaceAddrsFn: func() ([]multiaddr.Multiaddr, error) {
+					return []multiaddr.Multiaddr{multiaddr.StringCast("/ip4/203.0.113.42")}, nil
+				},
+			},
+			reprovideTrigger: make(chan struct{}, 1),
+			monitorTrigger:   make(chan struct{}, 1),
+		}
+		n.handleNetChange()
+		if !slices.Equal(n.config.ListenAddrs, listen) {
+			t.Fatalf("config.ListenAddrs mutated to %v, want %v", n.config.ListenAddrs, listen)
+		}
+	})
 }

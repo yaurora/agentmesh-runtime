@@ -513,6 +513,7 @@ func main() {
 					Store:                    store,
 					DiscoveryInterval:        discoveryIntervalFlag,
 					ListenAddrs:              listenAddrs,
+					BindAddr:                 bindAddrFlag,
 					EnableRelay:              enableRelayFlag,
 					NodeConfig:               nodeConfig,
 					KeyGracePeriod:           keyGracePeriodFlag,

@@ -1237,6 +1237,9 @@ func (n *AgentMeshNode) Start(ctx context.Context) (startErr error) {
 	}
 
 	// Start connection monitor and OS interface-change watcher
+	for _, w := range checkStaticBindWarnings(n.config.ListenAddrs, n.config.BindAddr) {
+		logger.Warn(w)
+	}
 	n.startConnectionMonitor(nodeCtx, n.config.MonitorBootstrap, n.config.MonitorInterval, 3)
 	n.startNetWatcher(nodeCtx)
 	n.startBackground(func() {
